@@ -1,0 +1,7 @@
+image = "ACCOUNT.dkr.ecr.us-east-1.amazonaws.com/cvbuilder:VERSION"
+app_secret = "arn:aws:secretsmanager:us-east-1:ACCOUNT:secret:EXAMPLE"
+
+enable_https = true
+certificate_arn = ""
+domain_name = ""
+# Fill certificate and hostname before planning. No secret values here.
