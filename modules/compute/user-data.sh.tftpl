@@ -1,0 +1,24 @@
+#!/bin/bash
+set -euo pipefail
+dnf install -y docker jq
+systemctl enable --now docker
+aws ecr get-login-password --region '${region}' | docker login --username AWS --password-stdin "$(echo '${image}' | cut -d/ -f1)"
+docker pull '${image}'
+install -m 600 /dev/null /etc/cvbuilder.env
+DB=$(aws secretsmanager get-secret-value --region '${region}' --secret-id '${db_secret}' --query SecretString --output text)
+KEY=$(aws secretsmanager get-secret-value --region '${region}' --secret-id '${app_secret}' --query SecretString --output text)
+{
+  echo 'DJANGO_DEBUG=0'
+  echo 'DJANGO_ALLOWED_HOSTS=${alb_dns},${domain_name}'
+  echo 'DJANGO_HTTPS=${enable_https}'
+  echo 'DJANGO_PUBLIC_HOST=${domain_name}'
+  echo 'DB_SSLMODE=require'
+  echo 'DB_HOST=${db_host}'
+  echo 'DB_NAME=cvbuilder'
+  echo "DB_USER=$(jq -r .username <<< "$DB")"
+  echo "DB_PASSWORD=$(jq -r .password <<< "$DB")"
+  echo "DJANGO_SECRET_KEY=$KEY"
+  echo 'AWS_STORAGE_BUCKET_NAME=${bucket}'
+  echo 'AWS_DEFAULT_REGION=${region}'
+} > /etc/cvbuilder.env
+docker run -d --restart always --name cvbuilder --env-file /etc/cvbuilder.env -p 8000:8000 '${image}'
