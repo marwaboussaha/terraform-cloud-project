@@ -214,15 +214,32 @@ jobs:
           : "${PLAN_KEY:?Missing PLAN_ENCRYPTION_KEY}"
           cd "environments/$TARGET"
           gpg --batch --pinentry-mode loopback --passphrase-fd 3 --decrypt "$RUNNER_TEMP/reviewed-plan/plan.tar.gpg" 3<<<"$PLAN_KEY" | tar -xf -
+      
       - name: Apply only the reviewed saved plan
+        shell: bash
         run: |
           set -euo pipefail
+
           : "${STATE_BUCKET:?Missing STATE_BUCKET}"
+
           cd "environments/$TARGET"
-          terraform init -input=false -lockfile=readonly -backend-config=backend.hcl.example -backend-config="bucket=$STATE_BUCKET"
-          if ! terraform apply -no-color -input=false -lock-timeout=5m tfplan > "$RUNNER_TEMP/terraform-apply.log" 2>&1; then
+
+          terraform init -input=false \
+            -lockfile=readonly \
+            -backend-config=backend.hcl.example \
+            -backend-config="bucket=$STATE_BUCKET"
+
+          if ! terraform apply -no-color \
+            -input=false \
+            -lock-timeout=5m \
+            tfplan > "$RUNNER_TEMP/terraform-apply.log" 2>&1; then
+
             echo "::error::Terraform Apply failed"
-            grep -E '^Error:|Provide an ECR image URI|Provide a Secrets Manager ARN|Use an ACM certificate ARN|Enter a hostname|Use 2 to 4 instances|At least two instances|DEV must have|All four mandatory tags|Use a valid IPv4|Exactly two distinct zones' "$RUNNER_TEMP/terraform-plan.log" || true
+
+            grep -E -A 15 '^Error:' \
+              "$RUNNER_TEMP/terraform-apply.log" || true
+
             exit 1
           fi
+
           echo 'Terraform apply completed successfully.'
