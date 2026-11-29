@@ -9,6 +9,10 @@ on:
         type: choice
         options: [dev, test, prod]
         required: true
+      image_uri:
+        description: Optional ECR image URI (overrides IMAGE_URI)
+        type: string
+        required: false
       deploy:
         description: Request deployment after plan review
         type: boolean
@@ -43,23 +47,17 @@ jobs:
 
   plan:
     needs: validate
-    if: >-
-      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
-      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]')
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        target: ${{ fromJSON(github.event_name == 'pull_request' && '["dev","test","prod"]' || format('["{0}"]', inputs.environment)) }}
-    environment: plan-${{ matrix.target }}
+    environment: plan-${{ inputs.environment }}
     env:
-      TARGET: ${{ matrix.target }}
+      TARGET: ${{ inputs.environment }}
       STATE_BUCKET: ${{ vars.STATE_BUCKET }}
-      TF_VAR_image: ${{ vars.IMAGE_URI }}
+      TF_VAR_image: ${{ inputs.image_uri || vars.IMAGE_URI }}
       TF_VAR_app_secret: ${{ vars.APP_SECRET_ARN }}
       TF_VAR_certificate_arn: ${{ vars.CERTIFICATE_ARN }}
       TF_VAR_domain_name: ${{ vars.DOMAIN_NAME }}
-      TF_VAR_enable_https: ${{ vars.ENABLE_HTTPS || 'true' }}
+      TF_VAR_enable_https: ${{ inputs.environment == 'prod' && 'true' || vars.ENABLE_HTTPS || 'false' }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -68,13 +66,42 @@ jobs:
         with:
           terraform_version: 1.10.5
           terraform_wrapper: false
-      - uses: aws-actions/configure-aws-credentials@v4
+      - name: Verify AWS secrets availability
+        shell: bash
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          AWS_SESSION_TOKEN: ${{ secrets.AWS_SESSION_TOKEN }}
+        run: |
+          set -euo pipefail
+          missing=0
+          for key in AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN; do
+            if [[ -z "${!key:-}" ]]; then
+              echo "::error::$key is MISSING"
+              missing=1
+            else
+              echo "$key is CONFIGURED"
+            fi
+          done
+          exit "$missing"
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
         with:
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
           aws-region: us-east-1
           mask-aws-account-id: true
+      - name: Verify AWS account
+        shell: bash
+        run: |
+          set -euo pipefail
+          account=$(aws sts get-caller-identity --query Account --output text)
+          if [[ "$account" != "392529366525" ]]; then
+            echo '::error::Unexpected AWS account'
+            exit 1
+          fi
+          echo 'AWS identity verified.'
       - name: Generate saved plan without printing it
         shell: bash
         run: |
@@ -82,6 +109,10 @@ jobs:
           : "${STATE_BUCKET:?Missing STATE_BUCKET}"
           : "${TF_VAR_image:?Missing IMAGE_URI}"
           : "${TF_VAR_app_secret:?Missing APP_SECRET_ARN}"
+          if [[ "$TARGET" == prod || "$TF_VAR_enable_https" == true ]]; then
+            : "${TF_VAR_certificate_arn:?Missing CERTIFICATE_ARN}"
+            : "${TF_VAR_domain_name:?Missing DOMAIN_NAME}"
+          fi
           cd "environments/$TARGET"
           terraform init -input=false -backend-config=backend.hcl.example -backend-config="bucket=$STATE_BUCKET"
           terraform validate
@@ -90,8 +121,8 @@ jobs:
       - name: Publish readable plan
         uses: actions/upload-artifact@v4
         with:
-          name: readable-plan-${{ matrix.target }}
-          path: environments/${{ matrix.target }}/plan.txt
+          name: readable-plan-${{ inputs.environment }}
+          path: environments/${{ inputs.environment }}/plan.txt
           retention-days: 3
           if-no-files-found: error
       - name: Encrypt exact deployment plan
@@ -107,8 +138,8 @@ jobs:
         if: github.event_name == 'workflow_dispatch' && inputs.deploy
         uses: actions/upload-artifact@v4
         with:
-          name: encrypted-plan-${{ matrix.target }}
-          path: environments/${{ matrix.target }}/plan.tar.gpg
+          name: encrypted-plan-${{ inputs.environment }}
+          path: environments/${{ inputs.environment }}/plan.tar.gpg
           retention-days: 3
           if-no-files-found: error
 
@@ -131,13 +162,42 @@ jobs:
         with:
           terraform_version: 1.10.5
           terraform_wrapper: false
-      - uses: aws-actions/configure-aws-credentials@v4
+      - name: Verify AWS secrets availability
+        shell: bash
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          AWS_SESSION_TOKEN: ${{ secrets.AWS_SESSION_TOKEN }}
+        run: |
+          set -euo pipefail
+          missing=0
+          for key in AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN; do
+            if [[ -z "${!key:-}" ]]; then
+              echo "::error::$key is MISSING"
+              missing=1
+            else
+              echo "$key is CONFIGURED"
+            fi
+          done
+          exit "$missing"
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
         with:
           aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
           aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
           aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
           aws-region: us-east-1
           mask-aws-account-id: true
+      - name: Verify AWS account
+        shell: bash
+        run: |
+          set -euo pipefail
+          account=$(aws sts get-caller-identity --query Account --output text)
+          if [[ "$account" != "392529366525" ]]; then
+            echo '::error::Unexpected AWS account'
+            exit 1
+          fi
+          echo 'AWS identity verified.'
       - uses: actions/download-artifact@v4
         with:
           name: encrypted-plan-${{ inputs.environment }}
