@@ -116,7 +116,11 @@ jobs:
           cd "environments/$TARGET"
           terraform init -input=false -backend-config=backend.hcl.example -backend-config="bucket=$STATE_BUCKET"
           terraform validate
-          terraform plan -input=false -lock-timeout=5m -out=tfplan > "$RUNNER_TEMP/terraform-plan.log" 2>&1 || { echo 'Terraform plan failed; investigate securely.'; exit 1; }
+          if ! terraform plan -no-color -input=false -lock-timeout=5m -out=tfplan > "$RUNNER_TEMP/terraform-plan.log" 2>&1; then
+            echo "::error::Terraform Plan failed"
+            grep -E '^[[:space:]│]*Error:' "$RUNNER_TEMP/terraform-plan.log" || true
+            exit 1
+          fi
           terraform show -no-color tfplan > plan.txt
       - name: Publish readable plan
         uses: actions/upload-artifact@v4
@@ -216,5 +220,9 @@ jobs:
           : "${STATE_BUCKET:?Missing STATE_BUCKET}"
           cd "environments/$TARGET"
           terraform init -input=false -lockfile=readonly -backend-config=backend.hcl.example -backend-config="bucket=$STATE_BUCKET"
-          terraform apply -input=false -lock-timeout=5m tfplan > "$RUNNER_TEMP/terraform-apply.log" 2>&1 || { echo 'Apply failed or plan is stale; investigate securely and generate a new plan.'; exit 1; }
+          if ! terraform apply -no-color -input=false -lock-timeout=5m tfplan > "$RUNNER_TEMP/terraform-apply.log" 2>&1; then
+            echo "::error::Terraform Apply failed"
+            grep -E '^[[:space:]│]*Error:' "$RUNNER_TEMP/terraform-apply.log" || true
+            exit 1
+          fi
           echo 'Terraform apply completed successfully.'
