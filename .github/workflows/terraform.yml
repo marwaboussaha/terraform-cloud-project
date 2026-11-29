@@ -1,0 +1,160 @@
+name: Terraform CI-CD
+
+on:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Target environment
+        type: choice
+        options: [dev, test, prod]
+        required: true
+      deploy:
+        description: Request deployment after plan review
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  TF_IN_AUTOMATION: 'true'
+  TF_INPUT: 'false'
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.10.5
+          terraform_wrapper: false
+      - run: terraform fmt -check -recursive
+      - name: Validate all environments and bootstrap
+        run: |
+          set -euo pipefail
+          for dir in bootstrap environments/dev environments/test environments/prod; do
+            terraform -chdir="$dir" init -backend=false -input=false
+            terraform -chdir="$dir" validate
+          done
+
+  plan:
+    needs: validate
+    if: >-
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]')
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: ${{ fromJSON(github.event_name == 'pull_request' && '["dev","test","prod"]' || format('["{0}"]', inputs.environment)) }}
+    environment: plan-${{ matrix.target }}
+    env:
+      TARGET: ${{ matrix.target }}
+      STATE_BUCKET: ${{ vars.STATE_BUCKET }}
+      TF_VAR_image: ${{ vars.IMAGE_URI }}
+      TF_VAR_app_secret: ${{ vars.APP_SECRET_ARN }}
+      TF_VAR_certificate_arn: ${{ vars.CERTIFICATE_ARN }}
+      TF_VAR_domain_name: ${{ vars.DOMAIN_NAME }}
+      TF_VAR_enable_https: ${{ vars.ENABLE_HTTPS || 'true' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.10.5
+          terraform_wrapper: false
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: us-east-1
+          mask-aws-account-id: true
+      - name: Generate saved plan without printing it
+        shell: bash
+        run: |
+          set -euo pipefail
+          : "${STATE_BUCKET:?Missing STATE_BUCKET}"
+          : "${TF_VAR_image:?Missing IMAGE_URI}"
+          : "${TF_VAR_app_secret:?Missing APP_SECRET_ARN}"
+          cd "environments/$TARGET"
+          terraform init -input=false -backend-config=backend.hcl.example -backend-config="bucket=$STATE_BUCKET"
+          terraform validate
+          terraform plan -input=false -lock-timeout=5m -out=tfplan > "$RUNNER_TEMP/terraform-plan.log" 2>&1 || { echo 'Terraform plan failed; investigate securely.'; exit 1; }
+          terraform show -no-color tfplan > plan.txt
+      - name: Publish readable plan
+        uses: actions/upload-artifact@v4
+        with:
+          name: readable-plan-${{ matrix.target }}
+          path: environments/${{ matrix.target }}/plan.txt
+          retention-days: 3
+          if-no-files-found: error
+      - name: Encrypt exact deployment plan
+        if: github.event_name == 'workflow_dispatch' && inputs.deploy
+        env:
+          PLAN_KEY: ${{ secrets.PLAN_ENCRYPTION_KEY }}
+        run: |
+          set -euo pipefail
+          : "${PLAN_KEY:?Missing PLAN_ENCRYPTION_KEY}"
+          cd "environments/$TARGET"
+          tar -cf - tfplan .terraform.lock.hcl | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 3 --symmetric --cipher-algo AES256 --output plan.tar.gpg 3<<<"$PLAN_KEY"
+      - name: Save encrypted deployment plan
+        if: github.event_name == 'workflow_dispatch' && inputs.deploy
+        uses: actions/upload-artifact@v4
+        with:
+          name: encrypted-plan-${{ matrix.target }}
+          path: environments/${{ matrix.target }}/plan.tar.gpg
+          retention-days: 3
+          if-no-files-found: error
+
+  apply:
+    needs: plan
+    if: github.event_name == 'workflow_dispatch' && inputs.deploy && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    concurrency:
+      group: terraform-apply-${{ inputs.environment }}
+      cancel-in-progress: false
+    env:
+      TARGET: ${{ inputs.environment }}
+      STATE_BUCKET: ${{ vars.STATE_BUCKET }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.10.5
+          terraform_wrapper: false
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-session-token: ${{ secrets.AWS_SESSION_TOKEN }}
+          aws-region: us-east-1
+          mask-aws-account-id: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: encrypted-plan-${{ inputs.environment }}
+          path: ${{ runner.temp }}/reviewed-plan
+      - name: Restore reviewed plan and provider lockfile
+        env:
+          PLAN_KEY: ${{ secrets.PLAN_ENCRYPTION_KEY }}
+        run: |
+          set -euo pipefail
+          : "${PLAN_KEY:?Missing PLAN_ENCRYPTION_KEY}"
+          cd "environments/$TARGET"
+          gpg --batch --pinentry-mode loopback --passphrase-fd 3 --decrypt "$RUNNER_TEMP/reviewed-plan/plan.tar.gpg" 3<<<"$PLAN_KEY" | tar -xf -
+      - name: Apply only the reviewed saved plan
+        run: |
+          set -euo pipefail
+          : "${STATE_BUCKET:?Missing STATE_BUCKET}"
+          cd "environments/$TARGET"
+          terraform init -input=false -lockfile=readonly -backend-config=backend.hcl.example -backend-config="bucket=$STATE_BUCKET"
+          terraform apply -input=false -lock-timeout=5m tfplan > "$RUNNER_TEMP/terraform-apply.log" 2>&1 || { echo 'Apply failed or plan is stale; investigate securely and generate a new plan.'; exit 1; }
+          echo 'Terraform apply completed successfully.'
